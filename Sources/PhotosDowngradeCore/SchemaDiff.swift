@@ -27,6 +27,16 @@ public struct SchemaDiff {
     public var hasBlockers: Bool { items.contains { $0.severity == .blocker } }
 
     public init(source: SchemaSnapshot, target: SchemaSnapshot) {
+        for name in source.skippedSearchIndexTables.sorted() {
+            let inTarget = target.tables[name] != nil || target.skippedSearchIndexTables.contains(name)
+            items.append(Item(severity: inTarget ? .blocker : .dataLoss, table: name, column: nil,
+                              note: inTarget ? "Unsupported FTS5 index exists in target; cannot safely omit"
+                                             : "Newer FTS5 search index cannot be read by this SQLite; omitted and rebuilt by Photos"))
+        }
+        for name in target.skippedSearchIndexTables.subtracting(source.skippedSearchIndexTables).sorted() {
+            items.append(Item(severity: .blocker, table: name, column: nil,
+                              note: "Target search index cannot be read by this SQLite"))
+        }
         let srcNorm = Self.normalizer(entities: source.entities)
         let dstNorm = Self.normalizer(entities: target.entities)
 
@@ -98,3 +108,4 @@ public struct SchemaDiff {
         return out.joined(separator: "\n")
     }
 }
+

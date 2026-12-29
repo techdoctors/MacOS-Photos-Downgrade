@@ -264,6 +264,14 @@ final class DatabaseRebuild {
     func run() throws {
         let src = try SchemaSnapshot(db: srcDB)
         let dst = try SchemaSnapshot(db: db)
+        let collisions = src.skippedSearchIndexTables.intersection(dst.tables.keys)
+        guard dst.skippedSearchIndexTables.isEmpty, collisions.isEmpty else {
+            throw Downgrader.Failure.validation("An unsupported FTS5 index exists in the target model; no database changes were installed.")
+        }
+        if !src.skippedSearchIndexTables.isEmpty {
+            report.droppedTables.append(contentsOf: src.skippedSearchIndexTables.sorted())
+            report.notes.append("Ventura compatibility: skipped only the incompatible Z_LeoLexeme_byContentFTSv2 FTS5 search index and its shadow tables. Photos rebuilds search. The original database is preserved in the verified backup.")
+        }
         try db.execute("ATTACH DATABASE '\(srcPath.replacingOccurrences(of: "'", with: "''"))' AS src")
         try db.execute("PRAGMA foreign_keys = OFF")
         try db.execute("BEGIN")
@@ -687,3 +695,4 @@ final class DatabaseRebuild {
 func sqlLiteral(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "''") + "'" }
 
 func q(_ identifier: String) -> String { "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+
