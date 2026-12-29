@@ -13,10 +13,11 @@ public enum SQLValue: Equatable {
     public var blob: Data? { if case .blob(let v) = self { return v }; return nil }
 }
 
-public struct SQLiteError: Error, CustomStringConvertible {
+public struct SQLiteError: LocalizedError, CustomStringConvertible {
     public let code: Int32
     public let message: String
     public var description: String { "SQLite error \(code): \(message)" }
+    public var errorDescription: String? { description }
 }
 
 /// Minimal SQLite wrapper. Source libraries are always opened immutable so we
@@ -114,21 +115,57 @@ public struct SchemaSnapshot {
     public let entities: [String: Int]
     /// Z_METADATA plist (store metadata: version hashes, PLModelVersion, ...).
     public let metadata: [String: Any]
+    /// Search-index tables omitted only when their FTS5 option is unsupported by this SQLite.
+    public let skippedSearchIndexTables: Set<String>
 
     public init(db: SQLiteDB) throws {
         var tables: [String: TableInfo] = [:]
-        let names = try db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-            .compactMap { $0["name"]?.text }
-        for name in names {
-            let cols = try db.query("PRAGMA table_info(\"\(name)\")").map { r in
+        let definitions = try db.query("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        var skipped: Set<String> = []
+        // This is a derived Photos search index, not an asset or Core Data entity table.
+        // SQLite before 3.43 cannot open FTS5 contentless_delete tables. Only this
+        // specific, verified index is exempt; other errors remain fatal.
+        let indexName = "Z_LeoLexeme_byContentFTSv2"
+        for row in definitions {
+            guard let name = row["name"]?.text else { continue }
+            let sql = row["sql"]?.text ?? ""
+            if name == indexName,
+               sql.lowercased().contains("create virtual table"),
+               sql.lowercased().contains("fts5"),
+               sql.lowercased().contains("contentless_delete") {
+                do {
+                    _ = try db.query("PRAGMA table_info(\"\(name)\")")
+                } catch let error as SQLiteError {
+                    guard error.code == SQLITE_ERROR,
+                          error.message.lowercased().contains("unrecognized option"),
+                          error.message.lowercased().contains("contentless_delete") else { throw error }
+                    for def in definitions {
+                        guard let n = def["name"]?.text else { continue }
+                        // FTS5's known shadow tables are part of this same index.
+                        let suffixes = ["_data", "_idx", "_content", "_docsize", "_config"]
+                        if n == name || suffixes.contains(where: { n == name + $0 }) { skipped.insert(n) }
+                    }
+                }
+            }
+        }
+
+        for row in definitions {
+            guard let name = row["name"]?.text, !skipped.contains(name) else { continue }
+            let cols: [[String: SQLValue]]
+            do {
+                cols = try db.query("PRAGMA table_info(\"\(name)\")")
+            } catch let error as SQLiteError {
+                throw SQLiteError(code: error.code, message: "PRAGMA table_info(\(name)): \(error.message)")
+            }
+            tables[name] = TableInfo(name: name, columns: cols.map { r in
                 ColumnInfo(name: r["name"]?.text ?? "",
                            type: r["type"]?.text ?? "",
                            notNull: (r["notnull"]?.int ?? 0) != 0,
                            hasDefault: r["dflt_value"].map { $0 != .null } ?? false,
                            primaryKey: (r["pk"]?.int ?? 0) != 0)
-            }
-            tables[name] = TableInfo(name: name, columns: cols)
+            })
         }
+        self.skippedSearchIndexTables = skipped
         self.tables = tables
 
         var entities: [String: Int] = [:]
@@ -148,3 +185,4 @@ public struct SchemaSnapshot {
         self.metadata = metadata
     }
 }
+
